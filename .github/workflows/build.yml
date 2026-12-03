@@ -31,21 +31,11 @@ jobs:
           fetch-depth: 1
           path: kernel
 
-      - name: Apply ZTE RNDIS patch
+      - name: Apply RNDIS host MAC patch
         working-directory: kernel
         run: |
-          set -euo pipefail
-          PATCH=.github/patches/zte-rndis.patch
-
-          if git apply --check "$PATCH"; then
-            git apply "$PATCH"
-            echo "Applied $PATCH"
-          elif git apply --reverse --check "$PATCH"; then
-            echo "$PATCH is already applied"
-          else
-            echo "::error::ZTE RNDIS patch does not apply cleanly"
-            exit 1
-          fi
+          git apply --check rndis-host-mac-5.10.patch &&
+          git apply rndis-host-mac-5.10.patch
 
       - name: Install build dependencies
         run: |
