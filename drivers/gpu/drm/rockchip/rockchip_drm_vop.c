@@ -1126,13 +1126,16 @@ static int to_vop_csc_mode(int csc_mode)
 	}
 }
 
-static void vop_disable_all_planes(struct vop *vop)
+static void vop_disable_all_planes(struct vop *vop, bool wait_for_latch)
 {
 	bool active;
 	int ret;
 
 	vop_disable_allwin(vop);
 	vop_cfg_done(vop);
+	if (!wait_for_latch)
+		return;
+
 	ret = readx_poll_timeout_atomic(vop_is_allwin_disabled,
 					vop, active, active,
 					10, 500 * 1000);
@@ -1837,7 +1840,7 @@ static void vop_crtc_atomic_disable_for_psr(struct drm_crtc *crtc,
 	if (vop->mcu_timing.mcu_pix_total)
 		VOP_CTRL_SET(vop, mcu_hold_mode, 1);
 	else
-		vop_disable_all_planes(vop);
+		vop_disable_all_planes(vop, true);
 	vop->aclk_rate = clk_get_rate(vop->aclk);
 	clk_set_rate(vop->aclk, vop->aclk_rate / 3);
 	vop->aclk_rate_reset = true;
@@ -1880,7 +1883,7 @@ static void vop_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_crtc_vblank_off(crtc);
 	VOP_CTRL_SET(vop, out_mode, ROCKCHIP_OUT_MODE_P888);
 	VOP_CTRL_SET(vop, afbdc_en, 0);
-	vop_disable_all_planes(vop);
+	vop_disable_all_planes(vop, true);
 
 	/*
 	 * Vop standby will take effect at end of current frame,
@@ -3203,7 +3206,7 @@ static void vop_crtc_close(struct drm_crtc *crtc)
 		return;
 	}
 
-	vop_disable_all_planes(vop);
+	vop_disable_all_planes(vop, true);
 	mutex_unlock(&vop->vop_lock);
 }
 
@@ -3647,6 +3650,7 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 	bool interlaced = !!(adjusted_mode->flags & DRM_MODE_FLAG_INTERLACE);
 	int for_ddr_freq = 0;
 	bool dclk_inv, yc_swap = false;
+	bool wait_for_latch;
 	int ret;
 	bool guarded = rockchip_drm_has_guarded_panel(crtc);
 	struct vop_panel_prepare_data prepare_data = {
@@ -3686,6 +3690,8 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 	DRM_DEV_INFO(vop->dev, "Update mode to %dx%d%s%d, type: %d\n",
 		     hdisplay, vdisplay, interlaced ? "i" : "p",
 		     drm_mode_vrefresh(adjusted_mode), s->output_type);
+	/* A stopped VOP has no frame boundary to latch window disables. */
+	wait_for_latch = !vop->panel_stopped;
 	vop_initial(crtc);
 	vop_disable_allwin(vop);
 	if (!guarded) {
@@ -3694,7 +3700,7 @@ static void vop_crtc_atomic_enable(struct drm_crtc *crtc,
 	}
 	s->mode_update = vop_crtc_mode_update(crtc);
 	if (s->mode_update)
-		vop_disable_all_planes(vop);
+		vop_disable_all_planes(vop, wait_for_latch);
 	/*
 	 * restore the lut table.
 	 */
@@ -4430,7 +4436,7 @@ static void vop_crtc_atomic_flush(struct drm_crtc *crtc,
 		ret = rockchip_drm_dma_attach_device(vop->drm_dev, vop->dev);
 		if (ret) {
 			vop->is_iommu_enabled = false;
-			vop_disable_all_planes(vop);
+			vop_disable_all_planes(vop, true);
 			dev_err(vop->dev, "failed to attach dma mapping, %d\n",
 				ret);
 		} else {
