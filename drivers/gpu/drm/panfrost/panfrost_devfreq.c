@@ -4,8 +4,11 @@
 #include <linux/clk.h>
 #include <linux/devfreq.h>
 #include <linux/devfreq_cooling.h>
+#include <linux/math64.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
+#include <linux/thermal.h>
 
 #include "panfrost_device.h"
 #include "panfrost_devfreq.h"
@@ -86,6 +89,85 @@ static struct devfreq_dev_profile panfrost_devfreq_profile = {
 	.get_dev_status = panfrost_devfreq_get_dev_status,
 };
 
+static unsigned long panfrost_devfreq_static_power(struct devfreq *devfreq,
+						   unsigned long voltage)
+{
+	struct panfrost_device *pfdev = dev_get_drvdata(devfreq->dev.parent);
+	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+	const s32 *coefficients = pfdevfreq->temperature_coefficients;
+	int temperature = READ_ONCE(pfdevfreq->power_zone->temperature);
+	s64 t, t2, t3, scale;
+	u64 coefficient, volts_cubed;
+
+	/* Cooling callbacks can run under a thermal zone lock. */
+	if (temperature == THERMAL_TEMP_INVALID)
+		temperature = 55000;
+	t = clamp(temperature, -40000, 125000);
+	t2 = div_s64(t * t, 1000);
+	t3 = div_s64(t * t2, 1000);
+	scale = coefficients[0] * 1000LL + coefficients[1] * t +
+		coefficients[2] * t2 + coefficients[3] * t3;
+	scale = clamp_t(s64, div_s64(scale, 1000), 0, 10000000);
+	coefficient = div_u64((u64)pfdevfreq->static_coefficient * scale,
+			      1000000);
+	/* The Mali simple model supplies static power in uW/V^3. */
+	volts_cubed = div_u64((u64)voltage * voltage, 1000);
+	volts_cubed = div_u64(volts_cubed * voltage, 1000);
+	return div_u64(coefficient * volts_cubed, 1000000);
+}
+
+static int panfrost_devfreq_read_power_model(struct panfrost_device *pfdev)
+{
+	struct panfrost_devfreq *pfdevfreq = &pfdev->pfdevfreq;
+	struct device *dev = pfdev->dev;
+	struct device_node *model;
+	const char *zone_name;
+	u32 coefficient;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_DEVFREQ_THERMAL))
+		return 0;
+
+	model = of_get_compatible_child(dev->of_node,
+					"arm,mali-simple-power-model");
+	if (!model) {
+		if (!of_property_read_u32(dev->of_node,
+					  "dynamic-power-coefficient",
+					  &coefficient))
+			pfdevfreq->cooling_power.dyn_power_coeff = coefficient;
+		return 0;
+	}
+
+	ret = of_property_read_u32(model, "dynamic-coefficient", &coefficient);
+	if (!ret && !coefficient)
+		ret = -EINVAL;
+	if (!ret)
+		ret = of_property_read_u32(model, "static-coefficient",
+					   &pfdevfreq->static_coefficient);
+	if (!ret)
+		ret = of_property_read_u32_array(model, "ts",
+				(u32 *)pfdevfreq->temperature_coefficients, 4);
+	if (!ret)
+		ret = of_property_read_string(model, "thermal-zone", &zone_name);
+	if (!ret) {
+		pfdevfreq->power_zone = thermal_zone_get_zone_by_name(zone_name);
+		if (IS_ERR(pfdevfreq->power_zone)) {
+			ret = PTR_ERR(pfdevfreq->power_zone);
+			if (ret == -ENODEV)
+				ret = -EPROBE_DEFER;
+		}
+	}
+	of_node_put(model);
+	if (ret)
+		return dev_err_probe(dev, ret, "invalid GPU power model\n");
+
+	pfdevfreq->cooling_power.dyn_power_coeff = coefficient;
+	pfdevfreq->cooling_power.get_static_power = panfrost_devfreq_static_power;
+	dev_info(dev, "Mali simple power model: dynamic %u static %u\n",
+		 coefficient, pfdevfreq->static_coefficient);
+	return 0;
+}
+
 int panfrost_devfreq_init(struct panfrost_device *pfdev)
 {
 	int ret;
@@ -119,6 +201,10 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	}
 	pfdevfreq->opp_of_table_added = true;
 
+	ret = panfrost_devfreq_read_power_model(pfdev);
+	if (ret)
+		goto err_fini;
+
 	spin_lock_init(&pfdevfreq->lock);
 
 	panfrost_devfreq_reset(pfdevfreq);
@@ -143,11 +229,21 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
 	}
 	pfdevfreq->devfreq = devfreq;
 
-	cooling = of_devfreq_cooling_register(dev->of_node, devfreq);
-	if (IS_ERR(cooling))
-		DRM_DEV_INFO(dev, "Failed to register cooling device\n");
+	if (pfdevfreq->cooling_power.dyn_power_coeff)
+		cooling = of_devfreq_cooling_register_power(dev->of_node, devfreq,
+							   &pfdevfreq->cooling_power);
 	else
+		cooling = of_devfreq_cooling_register(dev->of_node, devfreq);
+	if (IS_ERR(cooling)) {
+		if (pfdevfreq->cooling_power.dyn_power_coeff) {
+			ret = dev_err_probe(dev, PTR_ERR(cooling),
+					    "failed to register cooling device\n");
+			goto err_fini;
+		}
+		DRM_DEV_INFO(dev, "Failed to register cooling device\n");
+	} else {
 		pfdevfreq->cooling = cooling;
+	}
 
 	return 0;
 
