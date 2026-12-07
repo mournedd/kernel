@@ -128,7 +128,13 @@
     default-brightness-level = <200>;
 };
 &status_led { status = "disabled"; };
-&pwm0 { status = "disabled"; };
+/*
+ * Rumble motor on GPIO0_B7, the R36S rumble pin. The stock tree's gamepad
+ * names the pin (motor-gpio = <&gpio0 15 ...>) and switches it as a plain
+ * line with PWM0 off; dArkOS4Clone's working "UDT R36UltraX" tree drives the
+ * same pin with PWM0 at normal polarity. PWM0 stays on as in the base tree,
+ * so the joypad's rumble and its strength setting work here as on the R36S.
+ */
 
 &dsi {
 	panel@0 {
@@ -452,7 +458,6 @@
  */
 &joypad {
 	andr36oid,keycode-set = "rg351";
-	andr36oid,no-rumble;
 	pinctrl-0 = <&grc802_button_pins>;
 	io-channels = <&saradc 1>;
 	io-channel-names = "amux_adc";
