@@ -605,9 +605,9 @@ int panfrost_job_init(struct panfrost_device *pfdev)
 
 	spin_lock_init(&js->job_lock);
 
-	irq = platform_get_irq_byname(to_platform_device(pfdev->dev), "job");
-	if (irq <= 0)
-		return -ENODEV;
+	irq = panfrost_get_irq(pfdev, "job", "JOB");
+	if (irq < 0)
+		return irq;
 
 	ret = devm_request_irq(pfdev->dev, irq, panfrost_job_irq_handler,
 			       IRQF_SHARED, KBUILD_MODNAME "-job", pfdev);
