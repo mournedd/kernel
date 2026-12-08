@@ -3,7 +3,8 @@ name: Build andr36oid 5.10 kernel
 on:
   push:
     branches:
-      - darkosen-5.10
+      - main
+      - fix-unisoc-rndis-1782-000c
   workflow_dispatch:
 
 env:
@@ -122,7 +123,7 @@ jobs:
            	return 1;
            }
            EXPORT_SYMBOL_GPL(rndis_rx_fixup);
-          @@ -616,6 +634,17 @@ static const struct driver_info	rndis_poll_status_info = {
+          @@ -616,6 +634,28 @@ static const struct driver_info	rndis_poll_status_info = {
            	.tx_fixup =	rndis_tx_fixup,
            };
            
@@ -137,10 +138,21 @@ jobs:
           +	.tx_fixup =	rndis_tx_fixup,
           +};
           +
+          +static const struct driver_info	unisoc_rndis_info = {
+          +	.description =	"Unisoc RNDIS device",
+          +	.flags =	FLAG_ETHER | FLAG_POINTTOPOINT | FLAG_FRAMING_RN | FLAG_NO_SETINT,
+          +	.data =		RNDIS_DRIVER_DATA_DST_MAC_FIXUP,
+          +	.bind =		rndis_bind,
+          +	.unbind =	rndis_unbind,
+          +	.status =	rndis_status,
+          +	.rx_fixup =	rndis_rx_fixup,
+          +	.tx_fixup =	rndis_tx_fixup,
+          +};
+          +
            /*-------------------------------------------------------------------------*/
            
            static const struct usb_device_id	products [] = {
-          @@ -629,6 +658,16 @@ static const struct usb_device_id	products [] = {
+          @@ -629,6 +669,21 @@ static const struct usb_device_id	products [] = {
            	USB_VENDOR_AND_INTERFACE_INFO(0x238b,
            				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
            	.driver_info = (unsigned long)&rndis_info,
@@ -154,6 +166,11 @@ jobs:
           +	USB_VENDOR_AND_INTERFACE_INFO(0x19d2,
           +				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
           +	.driver_info = (unsigned long)&zte_rndis_info,
+          +}, {
+          +	/* Unisoc Phone RNDIS tethering (1782:000c) */
+          +	USB_DEVICE_AND_INTERFACE_INFO(0x1782, 0x000c,
+          +				      USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
+          +	.driver_info = (unsigned long)&unisoc_rndis_info,
            }, {
            	/* RNDIS is MSFT's un-official variant of CDC ACM */
            	USB_INTERFACE_INFO(USB_CLASS_COMM, 2 /* ACM */, 0x0ff),
