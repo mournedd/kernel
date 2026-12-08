@@ -175,31 +175,6 @@ module_param_named(dbg_level, dbg_enable, int, 0644);
 #define USER_CAP_MIN			1000
 #define USER_CAP_MAX			10000
 
-/*
- * charge_limit_percent: 0 = off, else stop charging at this level and
- * start again once the level has dropped CHRG_LIMIT_HYST points below it.
- * 100 behaves like off.
- */
-#define CHRG_LIMIT_MIN			60
-#define CHRG_LIMIT_HYST			5
-/*
- * The limit pauses charging the way Rockchip's own code does it
- * (rk817_bat_disable_charge in the 6.1 BSP and in U-Boot's fg_rk817):
- * a battery low-temperature threshold of 0 puts the charger's TS window
- * out of range, so it stops charging the battery but keeps feeding the
- * system and keeps the battery switch under power-path control.
- * 0xFF is the reset value (window always in range).
- */
-#define CHRG_LIMIT_TS_PAUSE		0x00
-#define CHRG_LIMIT_TS_RUN		0xFF
-/*
- * 5 s ticks after which a pause must show; from then on it is checked on
- * every tick, and only this many failed checks in a row turn the limit off
- */
-#define CHRG_LIMIT_CHECK_TICKS		6
-#define CHRG_LIMIT_CHECK_MA		100
-#define CHRG_LIMIT_CHECK_FAILS		3
-
 /* virtual params */
 #define VIRTUAL_CURRENT			1000
 #define VIRTUAL_VOLTAGE			3888
@@ -680,12 +655,6 @@ struct rk817_battery_device {
 	int				vol_check_cnt;
 	struct work_struct		cap_work;
 	int				cap_req;
-	int				chrg_limit;
-	bool				chrg_limit_hold;
-	bool				chrg_limit_broken;
-	int				chrg_limit_ticks;
-	int				chrg_limit_fails;
-	struct wake_lock		chrg_limit_lock;
 	unsigned long			charge_count;
 	u8				plugin_trigger;
 	u8				plugout_trigger;
@@ -2336,8 +2305,6 @@ static int rk817_battery_get_property(struct power_supply *psy,
 			val->intval = VIRTUAL_STATUS;
 		else if (battery->dsoc == 100 * 1000)
 			val->intval = POWER_SUPPLY_STATUS_FULL;
-		else if (battery->chrg_limit_hold)
-			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		else {
 			if ((battery->chip_id != RK809_ID) &&
 			    rk817_bat_get_charge_state(battery))
@@ -3160,160 +3127,32 @@ static void rk817_bat_voltage_check(struct rk817_battery_device *battery)
 		rk817_bat_zero_algo_prepare(battery);
 }
 
-/*
- * Charge limit (Settings > Battery on andr36oid). With the charger in and
- * the level at the limit, charging is paused through the TS window
- * (BAT_LTS_TS, see CHRG_LIMIT_TS_PAUSE). Nothing else changes: the PMIC
- * keeps powering the system from USB, the battery can still help out
- * when the load is above the input limit, and it takes over at once when
- * the charger is pulled. (The first version cleared 0xE4 bit 7, which the
- * BSP calls CHRG_EN but the RK817 datasheet calls POWERPATH_EN, the
- * battery switch. Nothing from Rockchip clears that bit at runtime.)
- * Charging starts again CHRG_LIMIT_HYST points below the limit, when the
- * limit is turned off, and whenever the charger goes away, so a console
- * that is unplugged always charges normally next time.
- * The PMIC charges on its own while the SoC sleeps, so the console stays
- * awake while it is charging towards the limit (from the charger, not the
- * battery) and may only sleep once charging is off.
- * While held, the pause is written again on every tick: an unplug and
- * replug (even a short one, or one during sleep) or a PMIC reset may put
- * 0xE9 back to its reset value, and the driver would not see it.
- * If a board ignores the TS window (for example a TS pin tied to ground),
- * the pause is undone after CHRG_LIMIT_CHECK_FAILS failed checks in a row
- * and the limit stays off until the next boot, so the status never claims
- * a pause that isn't real.
- */
-static void rk817_bat_charge_limit_set(struct rk817_battery_device *battery,
-				       bool pause)
+/* Keep the old init property writable during upgrades. */
+static ssize_t charge_limit_disabled_show(struct device *dev,
+					 struct device_attribute *attr, char *buf)
 {
-	/* forced: 0xE9 is cached, and the pause must reach the PMIC */
-	regmap_field_force_write(battery->rmap_fields[BAT_LTS_TS],
-				 pause ? CHRG_LIMIT_TS_PAUSE : CHRG_LIMIT_TS_RUN);
+	return sysfs_emit(buf, "0\n");
 }
 
-static int rk817_bat_charge_limit_ts(struct rk817_battery_device *battery)
-{
-	return (rk817_bat_field_read(battery, BAT_TS_H) << 8) |
-		rk817_bat_field_read(battery, BAT_TS_L);
-}
-
-static void rk817_bat_charge_limit_check(struct rk817_battery_device *battery,
-					 int limit)
-{
-	bool first = false, charging;
-	int sts;
-
-	if (battery->chrg_limit_ticks < CHRG_LIMIT_CHECK_TICKS) {
-		if (++battery->chrg_limit_ticks < CHRG_LIMIT_CHECK_TICKS)
-			return;
-		first = true;
-	}
-
-	sts = rk817_bat_field_read(battery, CHG_STS);
-	charging = (sts == DEAD_CHRG || sts == TRICKLE_CHRG ||
-		    sts == CC_OR_CV_CHRG) &&
-		   battery->current_avg > CHRG_LIMIT_CHECK_MA;
-	if (first || charging)
-		BAT_INFO("charge limit %d%%: %s, status %d, %dmA, ts 0x%04x\n",
-			 limit, charging ? "still charging" : "paused", sts,
-			 battery->current_avg,
-			 rk817_bat_charge_limit_ts(battery));
-	if (!charging) {
-		battery->chrg_limit_fails = 0;
-		return;
-	}
-	if (++battery->chrg_limit_fails < CHRG_LIMIT_CHECK_FAILS)
-		return;
-
-	rk817_bat_charge_limit_set(battery, false);
-	battery->chrg_limit_broken = true;
-	battery->chrg_limit_hold = false;
-	battery->change = true;
-	BAT_INFO("charge limit: this board keeps charging with the TS window closed, limit off until reboot\n");
-}
-
-static void rk817_bat_charge_limit(struct rk817_battery_device *battery)
-{
-	int limit = READ_ONCE(battery->chrg_limit);
-	int soc = rk817_bat_report_soc(battery);
-	bool active = limit > 0 && limit < MAX_PERCENTAGE &&
-		      battery->chip_id != RK809_ID &&
-		      battery->pdata->bat_mode != MODE_VIRTUAL &&
-		      !battery->chrg_limit_broken;
-	bool hold = battery->chrg_limit_hold;
-
-	if (!active || !battery->is_charging)
-		hold = false;
-	else if (soc >= limit)
-		hold = true;
-	else if (soc <= limit - CHRG_LIMIT_HYST)
-		hold = false;
-
-	if (hold != battery->chrg_limit_hold) {
-		rk817_bat_charge_limit_set(battery, hold);
-		battery->chrg_limit_hold = hold;
-		battery->chrg_limit_ticks = 0;
-		battery->chrg_limit_fails = 0;
-		battery->change = true;
-		BAT_INFO("charge limit %d%%: charging %s at %d%% (%dmV, %dmA)\n",
-			 limit, hold ? "off" : "on", soc,
-			 battery->voltage_avg, battery->current_avg);
-	} else if (hold) {
-		/* check what the last tick's write did, then write it again */
-		rk817_bat_charge_limit_check(battery, limit);
-		if (battery->chrg_limit_hold)
-			rk817_bat_charge_limit_set(battery, true);
-	}
-
-	if (active && !battery->chrg_limit_broken &&
-	    battery->is_charging && !battery->chrg_limit_hold)
-		wake_lock(&battery->chrg_limit_lock);
-	else
-		wake_unlock(&battery->chrg_limit_lock);
-}
-
-static ssize_t charge_limit_percent_show(struct device *dev,
-					 struct device_attribute *attr,
-					 char *buf)
-{
-	struct rk817_battery_device *battery = dev_get_drvdata(dev);
-
-	return sprintf(buf, "%d\n", READ_ONCE(battery->chrg_limit));
-}
-
-/* 0 = off, CHRG_LIMIT_MIN..100 (100 = off as well) */
 static ssize_t charge_limit_percent_store(struct device *dev,
 					  struct device_attribute *attr,
 					  const char *buf, size_t count)
 {
-	struct rk817_battery_device *battery = dev_get_drvdata(dev);
 	unsigned int limit;
 	int ret;
 
 	ret = kstrtouint(buf, 0, &limit);
 	if (ret)
 		return ret;
-	if (limit && (limit < CHRG_LIMIT_MIN || limit > MAX_PERCENTAGE))
+	if (limit && (limit < 60 || limit > MAX_PERCENTAGE))
 		return -EINVAL;
-
-	WRITE_ONCE(battery->chrg_limit, limit);
-	/* apply now instead of at the next 5 s tick */
-	mod_delayed_work(battery->bat_monitor_wq, &battery->bat_delay_work, 0);
-
 	return count;
 }
-static DEVICE_ATTR_RW(charge_limit_percent);
 
-/* 1 while the limit has switched charging off */
-static ssize_t charge_limit_active_show(struct device *dev,
-					struct device_attribute *attr,
-					char *buf)
-{
-	struct rk817_battery_device *battery = dev_get_drvdata(dev);
-
-	return sprintf(buf, "%d\n", battery->chrg_limit_hold ? 1 : 0);
-}
-static DEVICE_ATTR_RO(charge_limit_active);
+static DEVICE_ATTR(charge_limit_percent, 0644,
+		   charge_limit_disabled_show, charge_limit_percent_store);
+static DEVICE_ATTR(charge_limit_active, 0444, charge_limit_disabled_show, NULL);
+static DEVICE_ATTR(charge_limit_available, 0444, charge_limit_disabled_show, NULL);
 
 /*
  * Change the battery capacity at runtime (Settings > Battery on andr36oid).
@@ -3452,6 +3291,7 @@ static struct attribute *rk817_bat_attrs[] = {
 	&dev_attr_design_capacity_default_mah.attr,
 	&dev_attr_charge_limit_percent.attr,
 	&dev_attr_charge_limit_active.attr,
+	&dev_attr_charge_limit_available.attr,
 	NULL,
 };
 
@@ -3473,7 +3313,6 @@ static void rk817_battery_work(struct work_struct *work)
 	rk817_bat_lowpwr_check(battery);
 	rk817_bat_display_smooth(battery);
 	rk817_bat_voltage_check(battery);
-	rk817_bat_charge_limit(battery);
 	rk817_bat_power_supply_changed(battery);
 	rk817_bat_save_data(battery);
 	rk817_bat_output_info(battery);
@@ -3632,12 +3471,12 @@ static int rk817_battery_probe(struct platform_device *pdev)
 	rk817_bat_update_info(battery);
 
 	rk817_bat_output_info(battery);
-	/* a pause left over from a crash or hard reset must not stick */
-	if (battery->chip_id != RK809_ID &&
-	    battery->pdata->bat_mode != MODE_VIRTUAL &&
-	    rk817_bat_field_read(battery, BAT_LTS_TS) == CHRG_LIMIT_TS_PAUSE) {
-		rk817_bat_charge_limit_set(battery, false);
-		BAT_INFO("charge limit: cleared a pause left from the last run\n");
+	/* Clear any closed TS window left by an older charge-limit driver. */
+	if (battery->chip_id == RK817_ID &&
+	    battery->pdata->bat_mode != MODE_VIRTUAL) {
+		ret = regmap_field_force_write(battery->rmap_fields[BAT_LTS_TS], 0xff);
+		if (ret)
+			dev_warn(battery->dev, "failed to open legacy TS window: %d\n", ret);
 	}
 	battery->bat_monitor_wq = alloc_ordered_workqueue("%s",
 			WQ_MEM_RECLAIM | WQ_FREEZABLE, "rk817-bat-monitor-wq");
@@ -3669,8 +3508,6 @@ static int rk817_battery_probe(struct platform_device *pdev)
 
 	wake_lock_init(&battery->wake_lock, WAKE_LOCK_SUSPEND,
 		       "rk817_bat_lock");
-	wake_lock_init(&battery->chrg_limit_lock, WAKE_LOCK_SUSPEND,
-		       "rk817_charge_limit");
 
 	DBG("name: 0x%x", rk817_bat_field_read(battery, CHIP_NAME_H));
 	DBG("%x\n", rk817_bat_field_read(battery, CHIP_NAME_L));
@@ -3685,12 +3522,7 @@ static void rk817_battery_shutdown(struct platform_device *dev)
 
 	if (!battery)
 		return;
-	/* stop the monitor first, so it can't pause charging again */
 	cancel_delayed_work_sync(&battery->bat_delay_work);
-	/* a switched-off console must always charge */
-	if (battery->chip_id != RK809_ID &&
-	    battery->pdata->bat_mode != MODE_VIRTUAL)
-		rk817_bat_charge_limit_set(battery, false);
 }
 
 static time64_t __maybe_unused rk817_get_rtc_sec(void)
@@ -3730,14 +3562,9 @@ static int  rk817_bat_pm_suspend(struct device *dev)
 	battery->s2r = false;
 	battery->sleep_chrg_status = get_charge_status(battery);
 	battery->current_avg = rk817_bat_get_avg_current(battery);
-	/*
-	 * Held at the charge limit the charger is in but off: the system
-	 * runs from USB, so don't let resume book sleep time as discharge.
-	 */
 	if (battery->current_avg > 0 ||
 	    (battery->sleep_chrg_status == CC_OR_CV_CHRG) ||
-	    (battery->sleep_chrg_status == CHARGE_FINISH) ||
-	    battery->chrg_limit_hold)
+	    (battery->sleep_chrg_status == CHARGE_FINISH))
 		battery->sleep_chrg_online = 1;
 	else
 		battery->sleep_chrg_online = 0;

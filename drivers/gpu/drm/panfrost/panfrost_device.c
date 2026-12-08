@@ -201,6 +201,22 @@ err:
 	return err;
 }
 
+int panfrost_get_irq(struct panfrost_device *pfdev, const char *name,
+		     const char *legacy_name)
+{
+	int irq;
+
+	/* Older Rockchip device trees use upper-case interrupt names. */
+	irq = platform_get_irq_byname_optional(pfdev->pdev, name);
+	if (irq == -ENXIO)
+		irq = platform_get_irq_byname_optional(pfdev->pdev, legacy_name);
+	if (irq <= 0)
+		return dev_err_probe(pfdev->dev, irq ?: -ENXIO,
+				     "failed to get %s IRQ\n", name);
+
+	return irq;
+}
+
 int panfrost_device_init(struct panfrost_device *pfdev)
 {
 	int err;

@@ -18,6 +18,7 @@
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/types.h>
+#include <linux/overflow.h>
 #include <linux/of_platform.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -554,66 +555,101 @@ static int devfreq_notifier_call(struct notifier_block *nb,
  * on current decoding task. Then kernel driver can only translate the first
  * address then copy it all pps buffer.
  */
-static int fill_scaling_list_pps(struct rkvdec_task *task,
-				 int fd, int offset, int count,
-				 int pps_info_size, int sub_addr_offset)
+#define RKVDEC_HEVC_SCALING_LIST_BYTES	1360
+
+static bool rkvdec_is_dma_buf_fd(u32 fd)
 {
-	struct dma_buf *dmabuf = NULL;
-	void *vaddr = NULL;
-	u8 *pps = NULL;
-	u32 scaling_fd = 0;
-	int ret = 0;
+	struct dma_buf *buf;
+
+	if (fd > INT_MAX)
+		return false;
+	buf = dma_buf_get(fd);
+	if (IS_ERR(buf))
+		return false;
+	dma_buf_put(buf);
+	return true;
+}
+
+static int fill_scaling_list_pps(struct rkvdec_task *task,
+				 int fd, u32 offset, int count,
+				 int pps_info_size, int sub_addr_offset, bool hevc)
+{
+	struct dma_buf *dmabuf;
+	void *vaddr;
+	u8 *pps;
+	__le32 address;
+	u32 scaling_fd, scaling_offset = 0;
 	u32 base = sub_addr_offset;
+	int ret;
 
 	dmabuf = dma_buf_get(fd);
-	if (IS_ERR_OR_NULL(dmabuf)) {
-		mpp_err("invliad pps buffer\n");
-		return -ENOENT;
+	if (IS_ERR(dmabuf)) {
+		mpp_err("invalid pps buffer\n");
+		return PTR_ERR(dmabuf);
+	}
+	if (offset > dmabuf->size ||
+	    (size_t)count * pps_info_size > dmabuf->size - offset ||
+	    base + sizeof(address) > pps_info_size) {
+		ret = -EINVAL;
+		goto put;
 	}
 
-	ret = dma_buf_begin_cpu_access(dmabuf, DMA_FROM_DEVICE);
+	ret = dma_buf_begin_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
 	if (ret) {
 		mpp_err("can't access the pps buffer\n");
-		goto done;
+		goto put;
 	}
 
 	vaddr = dma_buf_vmap(dmabuf);
 	if (!vaddr) {
 		mpp_err("can't access the pps buffer\n");
 		ret = -EIO;
-		goto done;
+		goto end_access;
 	}
 	pps = vaddr + offset;
-	/* NOTE: scaling buffer in pps, have no offset */
-	memcpy(&scaling_fd, pps + base, sizeof(scaling_fd));
-	scaling_fd = le32_to_cpu(scaling_fd);
+	memcpy(&address, pps + base, sizeof(address));
+	scaling_fd = le32_to_cpu(address);
+	/* HEVC tables from legacy MPP can carry a packed FD and offset here. */
+	if (hevc && (scaling_fd >> 10) && !rkvdec_is_dma_buf_fd(scaling_fd)) {
+		scaling_offset = scaling_fd >> 10;
+		scaling_fd &= GENMASK(9, 0);
+		if (!scaling_fd) {
+			ret = -EINVAL;
+			goto unmap;
+		}
+	}
 	if (scaling_fd > 0) {
-		struct mpp_mem_region *mem_region = NULL;
-		u32 tmp = 0;
-		int i = 0;
+		struct mpp_mem_region *mem_region;
+		int i;
 
 		mem_region = mpp_task_attach_fd(&task->mpp_task,
 						scaling_fd);
 		if (IS_ERR(mem_region)) {
 			mpp_err("scaling list fd %d attach failed\n", scaling_fd);
 			ret = PTR_ERR(mem_region);
-			goto done;
+			goto unmap;
 		}
-
-		tmp = mem_region->iova & 0xffffffff;
-		tmp = cpu_to_le32(tmp);
+		if (hevc && (scaling_offset > mem_region->len ||
+			     mem_region->len - scaling_offset < RKVDEC_HEVC_SCALING_LIST_BYTES ||
+			     mem_region->iova > U32_MAX - scaling_offset)) {
+			ret = -EINVAL;
+			goto unmap;
+		}
+		address = cpu_to_le32(lower_32_bits(mem_region->iova) + scaling_offset);
 		mpp_debug(DEBUG_PPS_FILL,
 			  "pps at %p, scaling fd: %3d => %pad + offset %10d\n",
-			  pps, scaling_fd, &mem_region->iova, offset);
+			  pps, scaling_fd, &mem_region->iova, scaling_offset);
 
 		/* Fill the scaling list address in each pps entries */
 		for (i = 0; i < count; i++, base += pps_info_size)
-			memcpy(pps + base, &tmp, sizeof(tmp));
+			memcpy(pps + base, &address, sizeof(address));
 	}
 
-done:
+unmap:
 	dma_buf_vunmap(dmabuf, vaddr);
-	dma_buf_end_cpu_access(dmabuf, DMA_FROM_DEVICE);
+end_access:
+	dma_buf_end_cpu_access(dmabuf, DMA_BIDIRECTIONAL);
+put:
 	dma_buf_put(dmabuf);
 
 	return ret;
@@ -625,7 +661,7 @@ static int rkvdec_process_scl_fd(struct mpp_session *session,
 {
 	int ret = 0;
 	int pps_fd;
-	u32 pps_offset;
+	u32 pps_offset, extra_offset;
 	int idx = RKVDEC_REG_PPS_BASE_INDEX;
 	u32 fmt = RKVDEC_GET_FORMAT(task->reg[RKVDEC_REG_SYS_CTRL_INDEX]);
 
@@ -637,28 +673,26 @@ static int rkvdec_process_scl_fd(struct mpp_session *session,
 		pps_offset = task->reg[idx] >> 10;
 	}
 
-	pps_offset += mpp_query_reg_offset_info(&task->off_inf, idx);
+	extra_offset = mpp_query_reg_offset_info(&task->off_inf, idx);
+	if (check_add_overflow(pps_offset, extra_offset, &pps_offset))
+		return -EINVAL;
 	if (pps_fd > 0) {
-		int pps_info_offset;
 		int pps_info_count;
 		int pps_info_size;
 		int scaling_list_addr_offset;
 
 		switch (fmt) {
 		case RKVDEC_FMT_H264D:
-			pps_info_offset = pps_offset;
 			pps_info_count = 256;
 			pps_info_size = 32;
 			scaling_list_addr_offset = 23;
 			break;
 		case RKVDEC_FMT_H265D:
-			pps_info_offset = pps_offset;
 			pps_info_count = 64;
 			pps_info_size = 80;
 			scaling_list_addr_offset = 74;
 			break;
 		default:
-			pps_info_offset = 0;
 			pps_info_count = 0;
 			pps_info_size = 0;
 			scaling_list_addr_offset = 0;
@@ -668,7 +702,7 @@ static int rkvdec_process_scl_fd(struct mpp_session *session,
 		mpp_debug(DEBUG_PPS_FILL,
 			  "scaling list filling parameter:\n");
 		mpp_debug(DEBUG_PPS_FILL,
-			  "pps_info_offset %d\n", pps_info_offset);
+			  "pps_info_offset %u\n", pps_offset);
 		mpp_debug(DEBUG_PPS_FILL,
 			  "pps_info_count  %d\n", pps_info_count);
 		mpp_debug(DEBUG_PPS_FILL,
@@ -679,10 +713,11 @@ static int rkvdec_process_scl_fd(struct mpp_session *session,
 
 		if (pps_info_count) {
 			ret = fill_scaling_list_pps(task, pps_fd,
-						    pps_info_offset,
+						    pps_offset,
 						    pps_info_count,
 						    pps_info_size,
-						    scaling_list_addr_offset);
+						    scaling_list_addr_offset,
+						    fmt == RKVDEC_FMT_H265D);
 			if (ret) {
 				mpp_err("fill pps failed\n");
 				goto fail;

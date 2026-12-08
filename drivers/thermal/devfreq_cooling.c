@@ -14,6 +14,7 @@
 #include <linux/devfreq_cooling.h>
 #include <linux/export.h>
 #include <linux/idr.h>
+#include <linux/math64.h>
 #include <linux/slab.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_qos.h>
@@ -31,6 +32,7 @@ static DEFINE_IDA(devfreq_ida);
  * @id:		unique integer value corresponding to each
  *		devfreq_cooling_device registered.
  * @cdev:	Pointer to associated thermal cooling device.
+ * @cooling_ops:	Callbacks for this device, including its optional power ops.
  * @devfreq:	Pointer to associated devfreq device.
  * @cooling_state:	Current cooling state.
  * @power_table:	Pointer to table with maximum power draw for each
@@ -54,6 +56,7 @@ static DEFINE_IDA(devfreq_ida);
 struct devfreq_cooling_device {
 	int id;
 	struct thermal_cooling_device *cdev;
+	struct thermal_cooling_device_ops cooling_ops;
 	struct devfreq *devfreq;
 	unsigned long cooling_state;
 	u32 *power_table;
@@ -269,8 +272,8 @@ static int devfreq_cooling_get_requested_power(struct thermal_cooling_device *cd
 		dyn_power = dfc->power_table[state];
 
 		/* Scale dynamic power for utilization */
-		dyn_power *= status->busy_time;
-		dyn_power /= status->total_time;
+		dyn_power = div64_ul((u64)dyn_power * status->busy_time,
+				     status->total_time ?: 1);
 		/* Get static power */
 		static_power = get_static_power(dfc, freq);
 
@@ -315,13 +318,13 @@ static int devfreq_cooling_power2state(struct thermal_cooling_device *cdev,
 	unsigned long busy_time;
 	s32 dyn_power;
 	u32 static_power;
-	s32 est_power;
+	u64 est_power;
 	int i;
 
 	if (dfc->power_ops->get_real_power) {
 		/* Scale for resource utilization */
-		est_power = power * dfc->res_util;
-		est_power /= SCALE_ERROR_MITIGATION;
+		est_power = div_u64((u64)power * dfc->res_util,
+				    SCALE_ERROR_MITIGATION);
 	} else {
 		static_power = get_static_power(dfc, freq);
 
@@ -330,7 +333,8 @@ static int devfreq_cooling_power2state(struct thermal_cooling_device *cdev,
 
 		/* Scale dynamic power for utilization */
 		busy_time = status->busy_time ?: 1;
-		est_power = (dyn_power * status->total_time) / busy_time;
+		est_power = div64_ul((u64)dyn_power * status->total_time,
+				     busy_time);
 	}
 
 	/*
@@ -347,7 +351,7 @@ static int devfreq_cooling_power2state(struct thermal_cooling_device *cdev,
 	return 0;
 }
 
-static struct thermal_cooling_device_ops devfreq_cooling_ops = {
+static const struct thermal_cooling_device_ops devfreq_cooling_ops = {
 	.get_max_state = devfreq_cooling_get_max_state,
 	.get_cur_state = devfreq_cooling_get_cur_state,
 	.set_cur_state = devfreq_cooling_set_cur_state,
@@ -470,14 +474,15 @@ of_devfreq_cooling_register_power(struct device_node *np, struct devfreq *df,
 		return ERR_PTR(-ENOMEM);
 
 	dfc->devfreq = df;
+	dfc->cooling_ops = devfreq_cooling_ops;
 
 	if (dfc_power) {
 		dfc->power_ops = dfc_power;
 
-		devfreq_cooling_ops.get_requested_power =
+		dfc->cooling_ops.get_requested_power =
 			devfreq_cooling_get_requested_power;
-		devfreq_cooling_ops.state2power = devfreq_cooling_state2power;
-		devfreq_cooling_ops.power2state = devfreq_cooling_power2state;
+		dfc->cooling_ops.state2power = devfreq_cooling_state2power;
+		dfc->cooling_ops.power2state = devfreq_cooling_power2state;
 	}
 
 	err = devfreq_cooling_gen_tables(dfc);
@@ -498,7 +503,7 @@ of_devfreq_cooling_register_power(struct device_node *np, struct devfreq *df,
 	snprintf(dev_name, sizeof(dev_name), "thermal-devfreq-%d", dfc->id);
 
 	cdev = thermal_of_cooling_device_register(np, dev_name, dfc,
-						  &devfreq_cooling_ops);
+						  &dfc->cooling_ops);
 	if (IS_ERR(cdev)) {
 		err = PTR_ERR(cdev);
 		dev_err(df->dev.parent,

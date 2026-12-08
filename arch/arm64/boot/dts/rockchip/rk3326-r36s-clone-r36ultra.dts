@@ -264,6 +264,11 @@
 };
 
 
+/* Panfrost looks up IRQs by name. Kbase accepts either spelling. */
+&gpu {
+	interrupt-names = "gpu", "mmu", "job";
+};
+
 /* Preserve the hardware-tested USB peripheral default. */
 &u2phy_otg {
 	rockchip,default-otg-mode = "peripheral";

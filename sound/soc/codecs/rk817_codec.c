@@ -44,6 +44,19 @@ module_param(force_spk_hp, bool, 0644);
 MODULE_PARM_DESC(force_spk_hp,
 	"Drive speaker and headphones together (SPK_HP) on every active playback path, for clones with no electronic headphone detect");
 
+/*
+ * Which amplifier drives the speaker. Clone boards that look alike differ here:
+ * some feed an external amplifier from the headphone output (the device tree
+ * says "use-ext-amplifier"), others use the RK817's own Class-D output. With the
+ * wrong choice the speaker is silent. -1 keeps what the device tree says,
+ * 0 forces the built-in Class-D amplifier, 1 forces the external one. Read on
+ * every playback path change, so Kernel Tweaks can set it after boot.
+ */
+static int spk_amp = -1;
+module_param(spk_amp, int, 0644);
+MODULE_PARM_DESC(spk_amp,
+	"Speaker amplifier: -1 from the device tree, 0 built-in Class-D, 1 external");
+
 #define DBG(args...) \
 	do { \
 		if (dbg_enable) { \
@@ -123,6 +136,15 @@ struct rk817_codec_priv {
 	int spk_mute_delay;
 	int hp_mute_delay;
 };
+
+static bool rk817_ext_amp(struct rk817_codec_priv *rk817)
+{
+	if (spk_amp == 0)
+		return false;
+	if (spk_amp > 0)
+		return true;
+	return rk817->use_ext_amplifier;
+}
 
 static const struct reg_default rk817_reg_defaults[] = {
 	{ RK817_CODEC_DTOP_VUCTL, 0x003 },
@@ -709,7 +731,7 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 			snd_soc_component_write(component,
 						RK817_CODEC_ACLASSD_CFG2,
 						0xf7);
-		} else if (!rk817->use_ext_amplifier) {
+		} else if (!rk817_ext_amp(rk817)) {
 			/* power on dac ibias/l/r */
 			snd_soc_component_write(component, RK817_CODEC_ADAC_CFG1,
 						PWD_DACBIAS_ON | PWD_DACD_ON |
@@ -798,7 +820,7 @@ static int __rk817_set_playback_path(struct snd_soc_component *component,
 					PWD_DACBIAS_ON | PWD_DACD_ON |
 					PWD_DACL_ON | PWD_DACR_ON);
 
-		if (!rk817->use_ext_amplifier) {
+		if (!rk817_ext_amp(rk817)) {
 			/* CLASS D mode */
 			snd_soc_component_write(component,
 						RK817_CODEC_DDAC_MUTE_MIXCTL,
@@ -1255,7 +1277,7 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 		break;
 	case SPK_PATH:
 	case RING_SPK:
-		if (!rk817->use_ext_amplifier) {
+		if (!rk817_ext_amp(rk817)) {
 			/* power on dac ibias/l/r */
 			snd_soc_component_write(component, RK817_CODEC_ADAC_CFG1,
 				      PWD_DACBIAS_ON | PWD_DACD_ON |
@@ -1306,7 +1328,7 @@ static int rk817_resume_locked(struct snd_soc_component *component)
 			      PWD_DACBIAS_ON | PWD_DACD_ON |
 			      PWD_DACL_ON | PWD_DACR_ON);
 
-		if (!rk817->use_ext_amplifier) {
+		if (!rk817_ext_amp(rk817)) {
 			/* CLASS D mode */
 			snd_soc_component_write(component, RK817_CODEC_DDAC_MUTE_MIXCTL, CLASSD_MIXCTL);
 			/* CLASS D enable */
